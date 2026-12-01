@@ -41,6 +41,9 @@ New runs default to T1, requiring verified external controls and the
 T0/pilot must be explicitly selected. Always record the track actually run;
 the submission checker does not infer a missing track or certify enforcement.
 Do not reconstruct missing budgets or relabel a legacy run as the new protocol.
+The current T1 policy permits bounded provider-error retries. Unknown failed-call
+usage must retain its pre-reserved conservative charge, not an invented token
+measurement; such completed runs can still be submitted for scoring.
 
 <details>
 <summary>Commands for your agent or manual use</summary>

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "protocol_id": "astrovis-t1-20261123",
+  "protocol_id": "astrovis-t1-20261127",
   "profile": "T1",
   "unit": "one UID and one processing or visualization stage",
   "allowed_tools": ["list_inputs", "read_text", "write_candidate", "run_candidate", "submit"],
@@ -26,14 +26,27 @@
   "quota_resume": {
     "paused_state": "paused_provider_quota",
     "terminal": false,
-    "eligible": "Unfinished stage with remaining benchmark budgets; documented provider quota exhaustion, settled requests/checks and known usage.",
-    "clock": "Exclude only recorded provider-quota waits; preserve unused stage time. All other interruptions count.",
+    "eligible": "Unfinished stage with remaining benchmark budgets; documented provider quota exhaustion, settled requests/checks and exact or conservatively bounded usage.",
+    "clock": "Exclude recorded quota/backoff waits; preserve unused stage time. All other interruptions count.",
     "preserve": ["uid", "stage", "conversation", "candidates", "charged_requests", "known_tokens", "charged_checks", "remaining_stage_seconds", "harness_and_model"],
     "during_pause": "No inference polling, solver work, candidate checks, edits or hints.",
     "evidence": "generation_events.jsonl: provider error evidence, UTC pause/resume times, wall-time offsets, counters and state hashes.",
     "interval_fields": ["start_elapsed_seconds", "end_elapsed_seconds", "provider_error", "evidence_ref", "usage_known"],
-    "unknown_usage": "Block pending reconciliation; never assume zero.",
+    "unknown_usage": "Keep actual usage null and charge the entire enforced pre-reserved response cap on eligible provider failures; block if no trustworthy bound exists.",
     "terminal_stages": "Never reopen or reset."
+  },
+  "provider_recovery": {
+    "retries_per_stage": 3,
+    "within_existing_request_and_token_limits": true,
+    "backoff_seconds": [15, 60, 180],
+    "honor_retry_after": true,
+    "eligible_kinds": ["rate_limit", "quota_exhausted", "server_overload", "provider_internal_error", "http_502", "http_503", "http_504", "connection_error", "response_timeout", "interrupted_stream"],
+    "unknown_usage_charge": "entire_enforced_pre_reserved_output_cap_no_refund",
+    "failure_fields": ["kind", "evidence_ref", "reserved_output_tokens", "reported_output_tokens", "charged_output_tokens", "retry_dispatched"],
+    "retry_state": "same_history_configuration_and_candidates_no_duplicate_tool_effects",
+    "not_eligible": "valid answers, refusals, bad code, invalid tool arguments, candidate failures, scientific-data service failures or local harness bugs",
+    "exhausted_recovery": "pause_for_operator_review_no_fourth_retry",
+    "quota_reset": "wait_without_inference_polling"
   },
   "terminal_reasons": [
     "submitted", "model_request_limit", "output_token_limit",
@@ -42,7 +55,7 @@
   ],
   "ledger_fields": [
     "last_checked_code_sha256", "latest_complete_code_sha256", "terminal_reason",
-    "wall_elapsed_seconds", "quota_pauses"
+    "wall_elapsed_seconds", "quota_pauses", "provider_retry_pauses", "provider_failures"
   ],
-  "scope_note": "Quota-resumable contract for new runs. Existing pinned runs require explicit, recorded migration; historical evaluations are not retrospectively certified. This file is not an enforcement supervisor."
+  "scope_note": "Bounded provider recovery for new runs. Scientific budgets stay unchanged; bounded unknown usage is not exact measured usage. Existing runs require explicit recorded migration; old terminals and non-T1 runs are not retrospectively certified. This file is not an enforcement supervisor."
 }

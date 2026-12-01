@@ -3,11 +3,10 @@
 **Default track for new runs.** T0 and agent-pilot require explicit selection.
 Without verified external T1 controls, stop and ask; never silently downgrade.
 
-Version: **astrovis-t1-20261123**, for new runs. Provider-quota waits may now
-pause the stage clock; numerical budgets are unchanged. Historical and already
-pinned runs retain their recorded policies; this revision does not reopen,
-certify or rescore them. The [previous contract](../submission/protocols/astrovis-t1-20261110/t1_protocol.json)
-is retained for older submissions.
+Version: **astrovis-t1-20261127**, for new runs. Allow bounded provider-error
+retries and conservative token accounting when a failed response omits usage.
+Scientific budgets and evaluation stay unchanged. Earlier contracts are retained
+under `submission/protocols/`; this revision does not relabel or rescore old runs.
 Compare runs with matching protocol, harness and inputs; do not silently pool
 new-policy runs with historical T1 results as controlled replications.
 
@@ -69,14 +68,16 @@ operator-side, outside the solver's accessible workspace.
 | Output tokens per response | 8,192 |
 | Candidate checks | 3: initial check plus two revision/check opportunities |
 | Time per check | 600 seconds, or less if stage time is almost exhausted |
-| Stage wall time, excluding documented provider-quota waits | 2,400 seconds |
+| Stage wall time, excluding documented quota/backoff waits | 2,400 seconds |
+| Provider-error retries | 3 per stage, within the same request/token budgets |
 | Active checks / final submissions | One at a time / one |
 
 Charge an admitted request/check **before dispatch**, including errors and
 timeouts. Reject over-budget actions without launching them. No budget refunds,
 extra sessions or operator-side candidate runs. Persist counters and the remaining
-stage time; interruptions count except for the documented quota waits below.
-Unknown usage must stay unknown, never be reported as zero or controlled T1.
+stage time; interruptions count except for documented quota/backoff waits below.
+Unknown actual usage stays null; the bounded accounting rule below may permit
+continuation without inventing a measured token count.
 Perform environment smoke tests on synthetic inputs before benchmark sessions.
 
 A model request is one provider inference invocation, not one code revision or
@@ -94,25 +95,68 @@ UID/stage, conversation, candidates and harness/model configuration.
 
 - Keep all charged requests, known tokens, check counts and candidate hashes.
   A failed admitted request still counts; an account quota reset does **not**
-  reset benchmark budgets. Unknown usage blocks resumption pending reconciliation.
-- Pause only after all in-flight requests/checks have settled and usage is known,
+  reset benchmark budgets. Usage must be exact or conservatively bounded below.
+- Pause only after all in-flight requests/checks have settled and usage is accounted,
   while the stage still has budget. No solver calls, candidate execution,
   edits or human hints during the pause. Do not poll with inference requests.
-- Exclude only this recorded wait from the 2,400-second stage clock. On resume,
+- Exclude recorded quota/backoff waits from the 2,400-second stage clock. On resume,
   retain the unused time; never grant a fresh 40 minutes. All other interruptions
   and active work still count. Each check retains its 600-second cap.
 - Record quota error evidence, UTC pause/resume times, cumulative wall-time
   offsets, counters and state hashes in `generation_events.jsonl`. The ledger
   records `elapsed_seconds` (charged time), `wall_elapsed_seconds`, and
-  `quota_pauses` (empty when none). Each interval records `start_elapsed_seconds`,
+  `quota_pauses` and `provider_retry_pauses` (empty when none). Each interval records `start_elapsed_seconds`,
   `end_elapsed_seconds`, `provider_error`, `evidence_ref`, and `usage_known: true`.
-  Offsets measure wall time since stage start; waits must not overlap.
+  Offsets measure wall time since stage start; waits must not overlap across
+  either list. With unknown usage, set `usage_known: false` and use the matching
+  failure's `evidence_ref` to identify its conservative token charge.
 - A terminal stage stays closed, including a scientific failure or an exhausted
   benchmark budget. Do not restart it, replace its answer or switch providers.
 
-Use this policy only with a supervisor that persists and enforces quota pauses.
+Use this policy only with a supervisor that persists and enforces these rules.
 Existing pinned runs need a separately recorded, explicitly approved migration;
 do not silently change their contract or erase earlier terminals.
+
+## Provider failures: retry, do not restart
+
+Up to **three additional provider-error attempts per stage**, not per request,
+are allowed. They consume the existing 20-request and 32,768-output-token budgets;
+they are separate from the two scientific code-revision opportunities.
+
+- Eligible: provider-side rate/capacity limits, overload/internal errors, HTTP
+  502/503/504, transport disconnection, response timeout or interrupted stream.
+  Retain evidence that the fault was upstream, not a local adapter error.
+- Back off 15, 60 and 180 seconds, respectively, or longer if `Retry-After`
+  requires it. After a five-hour/seven-day allowance is exhausted, checkpoint
+  and wait for its reset instead of repeatedly calling the model. Non-inference
+  quota checks are allowed; they are not model attempts.
+- Retry only the failed inference from the same recorded history/configuration.
+  No new session, provider/model switch, prompt repair, reset, concurrent duplicate
+  or repeated tool side effect. Wait for in-flight work to settle. If execution
+  side effects cannot be reconciled, stop for operator review.
+- Do **not** retry valid answers, refusals, bad code, invalid tool arguments,
+  scientific-data download failures, failed candidate checks or local harness
+  bugs under this allowance. No extra final executions or best-of selection.
+- If recovery needs more than three retries, leave the stage paused for operator
+  review; do not issue a fourth recovery attempt or silently mark it complete.
+  Explicitly abandoning it freezes the usual candidate and records the failure.
+
+Before every inference, reserve an enforced output-token cap no larger than
+8,192 and the remaining stage budget, including observable reasoning. Charge
+known usage exactly. If a provider failure has no trustworthy usage, leave
+`reported_output_tokens: null` and charge the **entire pre-reserved cap** to the
+stage budget, without refund. Resume only if budget remains and the provider
+allows requests. If no enforceable cap or unambiguous attempt count exists,
+stop for review; unknown must never mean zero. A later correction is recorded
+separately and never buys extra attempts in this run.
+
+The ledger's `output_tokens` is budget charged, not necessarily measured usage.
+Record `provider_failures` with `kind`, `evidence_ref`, `reserved_output_tokens`,
+`reported_output_tokens`, `charged_output_tokens`, and `retry_dispatched`.
+Log pre-dispatch reservations, request IDs, failed responses, history/state
+hashes, waits and retries in operator-side events. Report conservative accounting
+separately from measured tokens/cost. A completed run may be scored under this
+version even with bounded unknown usage; it is not an exact-usage replication.
 
 ## Stop and freeze deterministically
 
@@ -130,7 +174,7 @@ failed, submit B rather than an earlier successful candidate.
 
 Hash the final normalized code and close the stage. Preserve all 144 terminal
 records, including missing stages. Failed checks do not authorize fresh attempts.
-An infrastructure problem is recorded, not repaired through an uncounted retry.
+Infrastructure recovery follows the bounded rules above, never uncounted retries.
 
 ## Freeze barrier and final evaluation
 

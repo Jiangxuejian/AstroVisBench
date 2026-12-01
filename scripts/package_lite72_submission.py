@@ -29,10 +29,11 @@ T1_LIMITS = dict(model_requests_per_stage=20, total_output_tokens_per_stage=3276
     per_response_output_tokens=8192, candidate_checks_per_stage=3,
     candidate_timeout_seconds=600, stage_wall_seconds=2400)
 T1_TOOLS = ['list_inputs', 'read_text', 'write_candidate', 'run_candidate', 'submit']
-T1_PROTOCOL_ID = 'astrovis-t1-20261123'
+T1_PROTOCOL_ID = 'astrovis-t1-20261127'
 T1_PROTOCOL = ROOT / 'submission/t1_protocol.json'
 T1_SOLVER_INSTRUCTIONS = ROOT / 'submission/t1_solver_instructions.txt'
 PREVIOUS_T1_PROTOCOL_ID = 'astrovis-t1-20261110'
+QUOTA_T1_PROTOCOL_ID = 'astrovis-t1-20261123'
 CONTEXT = ['setup_query', 'setup_gt_code', 'processing_query', 'processing_gt_code',
            'visualization_query', 'visualization_gt_code', 'processing_underspecifications',
            'visualization_underspecifications']
@@ -136,7 +137,7 @@ def png(uri, label):
 def t1_policy_paths(protocol_id):
     if protocol_id == T1_PROTOCOL_ID:
         return T1_PROTOCOL, T1_SOLVER_INSTRUCTIONS
-    require(protocol_id == PREVIOUS_T1_PROTOCOL_ID, 'Unsupported T1 protocol_id')
+    require(protocol_id in (PREVIOUS_T1_PROTOCOL_ID, QUOTA_T1_PROTOCOL_ID), 'Unsupported T1 protocol_id')
     directory = ROOT / 'submission/protocols' / protocol_id
     return directory / 't1_protocol.json', directory / 't1_solver_instructions.txt'
 
@@ -164,7 +165,44 @@ def declared_t1_contract(manifest):
     return contract
 
 
-def validate_quota_pauses(entry, contract):
+def validate_provider_failures(entry, contract):
+    """Check declared bounds, not actual provider/supervisor enforcement."""
+    recovery = contract.get('provider_recovery')
+    if recovery is None:
+        return set()
+    failures = entry['provider_failures']
+    require(isinstance(failures, list), 'T1 provider_failures must be an array')
+    charged, retries, bounded_refs, seen = 0, 0, set(), set()
+    for failure in failures:
+        require(isinstance(failure, dict) and all(field in failure for field in
+                recovery['failure_fields']), 'T1 provider failure fields missing')
+        require(failure['kind'] in recovery['eligible_kinds'], 'Ineligible T1 provider failure kind')
+        ref = failure['evidence_ref']
+        require(isinstance(ref, str) and ref.strip() and ref not in seen,
+                'T1 provider failures require unique error evidence')
+        seen.add(ref)
+        reserved, reported, charge = (failure[field] for field in
+            ['reserved_output_tokens', 'reported_output_tokens', 'charged_output_tokens'])
+        require(type(reserved) is int and 0 < reserved <= T1_LIMITS['per_response_output_tokens'],
+                'T1 provider failure requires an enforced pre-reserved response cap')
+        require(type(charge) is int and 0 <= charge <= reserved, 'Invalid T1 failure token charge')
+        if reported is None:
+            require(charge == reserved, 'Unknown T1 failure usage must charge the entire reservation')
+            bounded_refs.add(ref)
+        else:
+            require(type(reported) is int and 0 <= reported <= reserved and charge == reported,
+                    'Known T1 failure usage must be charged exactly within its reservation')
+        require(type(failure['retry_dispatched']) is bool, 'T1 retry_dispatched must be boolean')
+        retries += int(failure['retry_dispatched'])
+        charged += charge
+    require(retries <= recovery['retries_per_stage'], 'T1 allows at most three provider retries per stage')
+    require(entry['model_requests'] >= max(len(failures), 1 + retries if failures else 0),
+            'T1 provider attempts/retries must consume the model request budget')
+    require(charged <= entry['output_tokens'], 'T1 failure charges exceed the declared stage token budget')
+    return bounded_refs
+
+
+def validate_quota_pauses(entry, contract, bounded_refs):
     """Validate declared wait arithmetic; events/isolation still require review."""
     if 'quota_resume' not in contract:
         return
@@ -174,19 +212,33 @@ def validate_quota_pauses(entry, contract):
 
     wall, charged = entry['wall_elapsed_seconds'], entry['elapsed_seconds']
     require(seconds(wall) and wall >= charged, 'T1 wall_elapsed_seconds is invalid')
-    pauses = entry['quota_pauses']
-    require(isinstance(pauses, list), 'T1 quota_pauses must be an array')
+    groups = [entry['quota_pauses']]
+    if 'provider_recovery' in contract:
+        groups.append(entry['provider_retry_pauses'])
+    require(all(isinstance(group, list) for group in groups), 'T1 quota_pauses/provider_retry_pauses must be arrays')
+    intervals = []
+    for group in groups:
+        previous_end = 0
+        for pause in group:
+            require(isinstance(pause, dict) and all(field in pause for field in
+                    contract['quota_resume']['interval_fields']), 'T1 quota pause fields missing')
+            start, end = pause['start_elapsed_seconds'], pause['end_elapsed_seconds']
+            require(seconds(start) and seconds(end) and previous_end <= start < end <= wall,
+                    'T1 quota pause intervals must be ordered, nonoverlapping and within wall time')
+            require(all(isinstance(pause[field], str) and pause[field].strip()
+                        for field in ['provider_error', 'evidence_ref']),
+                    'T1 quota pause requires provider error evidence')
+            require(pause['usage_known'] is True or (pause['usage_known'] is False
+                    and pause['evidence_ref'] in bounded_refs),
+                    'T1 quota resumption requires known usage or a conservative failure charge')
+            if group is entry.get('provider_retry_pauses'):
+                require(pause['evidence_ref'] in {failure['evidence_ref'] for failure in entry['provider_failures']},
+                        'T1 provider retry pause requires matching failure evidence')
+            intervals.append((start, end))
+            previous_end = end
     previous_end, excluded = 0, 0
-    for pause in pauses:
-        require(isinstance(pause, dict) and all(field in pause for field in
-                contract['quota_resume']['interval_fields']), 'T1 quota pause fields missing')
-        start, end = pause['start_elapsed_seconds'], pause['end_elapsed_seconds']
-        require(seconds(start) and seconds(end) and previous_end <= start < end <= wall,
-                'T1 quota pause intervals must be ordered, nonoverlapping and within wall time')
-        require(pause['usage_known'] is True, 'T1 quota resumption requires known usage')
-        require(all(isinstance(pause[field], str) and pause[field].strip()
-                    for field in ['provider_error', 'evidence_ref']),
-                'T1 quota pause requires provider error evidence')
+    for start, end in sorted(intervals):
+        require(previous_end <= start, 'T1 wait intervals must be nonoverlapping across all wait types')
         excluded += end - start
         previous_end = end
     require(math.isclose(wall - excluded, charged, rel_tol=0, abs_tol=1e-6),
@@ -196,7 +248,8 @@ def validate_quota_pauses(entry, contract):
 def validate_t1_freeze(entry, contract):
     for field in contract['ledger_fields']:
         require(field in entry, f'Versioned T1 ledger must record {field}')
-    validate_quota_pauses(entry, contract)
+    bounded_refs = validate_provider_failures(entry, contract)
+    validate_quota_pauses(entry, contract, bounded_refs)
     reason = entry['terminal_reason']
     require(reason in contract['terminal_reasons'], 'Unknown T1 terminal_reason')
     last, latest = entry['last_checked_code_sha256'], entry['latest_complete_code_sha256']
@@ -325,6 +378,13 @@ def validate(run, benchmark):
     return dict(run_id=manifest['run_id'], track=manifest['track'], workflows=72,
         generation_protocol=manifest['generation'].get('protocol_id'),
         protocol_declaration_check=protocol_check,
+        provider_retries=sum(int(failure['retry_dispatched']) for entry in ledger
+                             for failure in entry.get('provider_failures', []))
+                             if t1_contract and 'provider_recovery' in t1_contract else None,
+        usage_accounting=('conservative_upper_bound' if any(
+            failure['reported_output_tokens'] is None for entry in ledger
+            for failure in entry['provider_failures']) else 'reported_usage')
+            if t1_contract and 'provider_recovery' in t1_contract else 'legacy_or_not_applicable',
         stage_terminals=144, missing_stages=missing,
         status='needs_missing_submission_accounting' if missing else 'structurally_complete_unjudged',
         visualization_records=dict(crash=crash, plot_count_failure=multi, single_png=single),

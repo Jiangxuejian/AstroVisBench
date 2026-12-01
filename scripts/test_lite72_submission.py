@@ -110,7 +110,8 @@ class SubmissionTests(unittest.TestCase):
             entry.update(candidate_checks=checks,
                 last_checked_code_sha256=entry['code_sha256'] if checks else None,
                 latest_complete_code_sha256=entry['code_sha256'], terminal_reason='submitted',
-                wall_elapsed_seconds=entry['elapsed_seconds'], quota_pauses=[])
+                wall_elapsed_seconds=entry['elapsed_seconds'], quota_pauses=[],
+                provider_retry_pauses=[], provider_failures=[])
         (self.run/'generation_events.jsonl').write_text('{"synthetic":true}\n')
         self.flush()
 
@@ -377,12 +378,132 @@ class SubmissionTests(unittest.TestCase):
 
     def test_quota_contract_requires_explicit_clock_evidence_even_without_pauses(self):
         self.versioned_t1()
-        for field in ['wall_elapsed_seconds', 'quota_pauses']:
+        for field in ['wall_elapsed_seconds', 'quota_pauses', 'provider_retry_pauses', 'provider_failures']:
             original = self.ledger[0].pop(field)
             self.flush()
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'must record '+field):
                 self.validate()
             self.ledger[0][field] = original
+
+    def provider_failure(self, evidence='events:failure-1', reported=None, retry=True):
+        return dict(kind='server_overload', evidence_ref=evidence,
+                    reserved_output_tokens=8192, reported_output_tokens=reported,
+                    charged_output_tokens=8192 if reported is None else reported,
+                    retry_dispatched=retry)
+
+    def test_provider_unknown_usage_is_bounded_not_zero_and_remains_scoreable(self):
+        self.versioned_t1()
+        entry = self.ledger[0]
+        failure = self.provider_failure()
+        entry.update(model_requests=2, output_tokens=8202, provider_failures=[failure])
+        self.flush()
+        summary = self.validate()
+        self.assertEqual(summary['usage_accounting'], 'conservative_upper_bound')
+        self.assertEqual(summary['provider_retries'], 1)
+        self.assertEqual(summary['status'], 'structurally_complete_unjudged')
+        self.assertIsNone(failure['reported_output_tokens'])
+        failure['charged_output_tokens'] = 0
+        self.flush()
+        with self.assertRaisesRegex(ValueError, 'entire reservation'):
+            self.validate()
+
+    def test_provider_known_usage_charged_exactly_including_verified_zero(self):
+        self.versioned_t1()
+        entry = self.ledger[0]
+        failure = self.provider_failure(reported=0)
+        entry.update(model_requests=2, provider_failures=[failure])
+        self.flush()
+        self.assertEqual(self.validate()['usage_accounting'], 'reported_usage')
+        failure.update(reported_output_tokens=100, charged_output_tokens=0)
+        self.flush()
+        with self.assertRaisesRegex(ValueError, 'charged exactly'):
+            self.validate()
+        failure['charged_output_tokens'] = 100
+        self.flush()
+        with self.assertRaisesRegex(ValueError, 'failure charges exceed'):
+            self.validate()
+
+    def test_provider_retries_capped_per_stage_and_charged_as_requests(self):
+        self.versioned_t1()
+        entry = self.ledger[0]
+        failures = [self.provider_failure(evidence=f'events:{i}') for i in range(3)]
+        entry.update(model_requests=4, output_tokens=24586, provider_failures=failures)
+        self.flush()
+        self.assertEqual(self.validate()['provider_retries'], 3)
+        entry['model_requests'] = 3
+        self.flush()
+        with self.assertRaisesRegex(ValueError, 'consume the model request budget'):
+            self.validate()
+        entry.update(model_requests=5, output_tokens=32768)
+        failures.append(self.provider_failure(evidence='events:4'))
+        self.flush()
+        with self.assertRaisesRegex(ValueError, 'at most three'):
+            self.validate()
+        failures[-1]['retry_dispatched'] = False
+        self.flush()
+        self.assertEqual(self.validate()['provider_retries'], 3)
+
+    def test_provider_recovery_requires_eligible_evidenced_bounded_failures(self):
+        self.versioned_t1()
+        entry = self.ledger[0]
+        failure = self.provider_failure()
+        entry.update(model_requests=2, output_tokens=8202, provider_failures=[failure])
+        for field, value, error in [('kind', 'invalid_tool_arguments', 'Ineligible'),
+                ('reserved_output_tokens', 0, 'pre-reserved response cap'),
+                ('reserved_output_tokens', 8193, 'pre-reserved response cap'),
+                ('reserved_output_tokens', True, 'pre-reserved response cap'),
+                ('evidence_ref', '', 'unique error evidence'),
+                ('retry_dispatched', 1, 'must be boolean')]:
+            original = failure[field]
+            failure[field] = value
+            self.flush()
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, error):
+                self.validate()
+            failure[field] = original
+        entry['provider_failures'].append(dict(failure))
+        self.flush()
+        with self.assertRaisesRegex(ValueError, 'unique error evidence'):
+            self.validate()
+
+    def test_provider_backoff_and_unknown_quota_wait_require_matching_bound(self):
+        self.versioned_t1()
+        entry = self.ledger[0]
+        failure = self.provider_failure()
+        pause = dict(start_elapsed_seconds=0.5, end_elapsed_seconds=15.5,
+                     provider_error='server_is_overloaded', evidence_ref=failure['evidence_ref'], usage_known=False)
+        entry.update(model_requests=2, output_tokens=8202, provider_failures=[failure],
+                     wall_elapsed_seconds=16, provider_retry_pauses=[pause])
+        self.flush()
+        self.validate()
+        pause['evidence_ref'] = 'events:unaccounted'
+        self.flush()
+        with self.assertRaisesRegex(ValueError, 'conservative failure charge'):
+            self.validate()
+        pause['evidence_ref'] = failure['evidence_ref']
+        entry['quota_pauses'] = [dict(pause)]
+        self.flush()
+        with self.assertRaisesRegex(ValueError, 'nonoverlapping across'):
+            self.validate()
+        entry['provider_retry_pauses'] = []
+        self.flush()
+        self.validate()
+
+    def test_quota_only_policy_does_not_inherit_unknown_usage_relaxation(self):
+        self.versioned_t1()
+        protocol, solver = bundle.t1_policy_paths(bundle.QUOTA_T1_PROTOCOL_ID)
+        self.manifest['generation'].update(protocol_id=bundle.QUOTA_T1_PROTOCOL_ID,
+            protocol_sha256=bundle.sha(protocol), solver_instructions_sha256=bundle.sha(solver))
+        for entry in self.ledger:
+            entry.pop('provider_failures')
+            entry.pop('provider_retry_pauses')
+        self.flush()
+        self.assertEqual(self.validate()['generation_protocol'], bundle.QUOTA_T1_PROTOCOL_ID)
+        entry = self.ledger[0]
+        entry.update(wall_elapsed_seconds=16, quota_pauses=[dict(start_elapsed_seconds=0.5,
+            end_elapsed_seconds=15.5, provider_error='quota', evidence_ref='events:1', usage_known=False)])
+        self.flush()
+        with self.assertRaisesRegex(ValueError, 'known usage'):
+            self.validate()
 
     def test_previous_pinned_policy_remains_accepted_and_packaged_unchanged(self):
         self.versioned_t1(checks=1)

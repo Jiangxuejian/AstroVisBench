@@ -43,8 +43,9 @@ Data downloads: [GitHub](https://github.com/Jiangxuejian/AstroVisBench/releases/
 
 T1 requires verified external controls; otherwise stop and ask. No-tool T0 or
 unverified agent-pilot runs require explicit selection and separate reporting.
-Provider quota resets allow unfinished T1 tasks to resume with their existing
-history and remaining budgets; documented quota waits do not consume stage time.
+T1 allows up to three provider-error retries per stage within existing budgets,
+and resumption after quota resets. Documented quota/backoff waits do not consume
+stage time; unknown failure usage is conservatively charged, never assumed zero.
 
 Lite-72 spans spectroscopy, photometry, imaging, time series, cosmology and
 simulation/modeling, using provisional notebook-family labels. It is a fixed
