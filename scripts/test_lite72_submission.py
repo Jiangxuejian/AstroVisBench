@@ -15,6 +15,7 @@ import package_lite72_submission as bundle
 
 PNG = 'data:image/png;base64,' + base64.b64encode(
     base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aB1cAAAAASUVORK5CYII=')).decode()
+LEGACY_PNG = PNG.replace('png;', 'png,', 1)
 
 
 def dump(path, value):
@@ -29,7 +30,7 @@ class SubmissionTests(unittest.TestCase):
         self.run = self.root / 'run'
         self.run.mkdir()
         self.source = self.root / 'original.json'
-        records = [dict(uid=f'uid-{i:03}', gt_visualization=PNG,
+        records = [dict(uid=f'uid-{i:03}', gt_visualization=LEGACY_PNG,
                         processing_gen_code='', visualization_gen_code='',
                         **{key:f'{key}-{i}' for key in bundle.CONTEXT}) for i in range(432)]
         dump(self.source, records)
@@ -546,6 +547,18 @@ class SubmissionTests(unittest.TestCase):
         self.flush()
         with self.assertRaisesRegex(ValueError, 'embedded PNG'):
             self.validate()
+
+    def test_both_png_prefixes_keep_strict_payload_validation(self):
+        for uri in (PNG, LEGACY_PNG):
+            with self.subTest(uri=uri):
+                bundle.png(uri, 'test PNG')
+                prefix = uri.split('base64,', 1)[0] + 'base64,'
+                with self.assertRaisesRegex(ValueError, 'invalid base64'):
+                    bundle.png(prefix + '%%%=', 'test PNG')
+                with self.assertRaisesRegex(ValueError, 'invalid PNG signature'):
+                    bundle.png(prefix + 'aGVsbG8=', 'test PNG')
+        with self.assertRaisesRegex(ValueError, 'embedded PNG'):
+            bundle.png(PNG.replace('image/png', 'image/jpeg', 1), 'test PNG')
 
     def test_crash_and_plot_count_failures_not_dropped(self):
         self.executed[0]['visualization_test'] = dict(vis_success=False, gen_vis_list=[])

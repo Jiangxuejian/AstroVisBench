@@ -125,10 +125,13 @@ def by_uid(records, expected, label):
 
 
 def png(uri, label):
-    require(isinstance(uri, str) and uri.startswith('data:image/png;base64,'),
+    # The pinned references use the legacy comma form; generated plots may use
+    # the standard semicolon form. Neither needs to be rewritten.
+    prefixes = ('data:image/png;base64,', 'data:image/png,base64,')
+    require(isinstance(uri, str) and uri.startswith(prefixes),
             f'{label}: judge requires an embedded PNG, not a local image path')
     try:
-        raw = base64.b64decode(''.join(uri.split(',', 1)[1].split()), validate=True)
+        raw = base64.b64decode(''.join(uri.split('base64,', 1)[1].split()), validate=True)
     except (ValueError, TypeError) as error:
         raise ValueError(f'{label}: invalid base64') from error
     require(raw.startswith(b'\x89PNG\r\n\x1a\n'), f'{label}: invalid PNG signature')
